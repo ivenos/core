@@ -361,10 +361,7 @@ def get_api_events(
     async def api_call(entity_id: str) -> dict[str, Any]:
         client = await hass_client()
         response = await client.get(
-            # The start/end times are arbitrary since they are
-            # ignored by `_mock_calendar` which just returns all
-            # events for the calendar.
-            f"/api/calendars/{entity_id}?start=2022-01-01&end=2022-01-01"
+            f"/api/calendars/{entity_id}?start=2017-11-27&end=2017-11-28"
         )
         assert response.status == HTTPStatus.OK
         return await response.json()
@@ -1103,7 +1100,7 @@ async def test_get_events(
     await setup_platform_cb()
 
     events = await get_api_events(TEST_ENTITY)
-    assert len(events) == 18
+    assert len(events) == 12
     assert calendars[0].call
 
 
@@ -1199,7 +1196,7 @@ END:VCALENDAR"""
 
     assert len(events) == 1
     assert events[0]["uid"] == "original-event-uid"
-    assert events[0]["recurrence_id"] == "2017-11-27 17:00:00+00:00"
+    assert events[0]["recurrence_id"] == "20171127T170000Z"
     assert events[0]["summary"] == "Modified occurrence"
 
 
@@ -1248,11 +1245,48 @@ def _mock_calendar_holding(name: str, vevents: list[str]) -> Mock:
     calendar = _mock_calendar(name)
     calendar.search = MagicMock(
         return_value=[
-            Event(None, f"{idx}.ics", vevent, calendar, str(idx))
+            Event(None, f"{idx}.ics", vevent, calendar)
             for idx, vevent in enumerate(vevents)
         ]
     )
     return calendar
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "custom_calendars": [
+                {"name": CALENDAR_NAME, "calendar": CALENDAR_NAME, "search": ".*"}
+            ]
+        }
+    ],
+)
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
+                [
+                    "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Test//CalDAV Client//EN\n"
+                    "BEGIN:VEVENT\nUID:no-title\nDTSTAMP:20171125T000000Z\n"
+                    "DTSTART:20171127T170000Z\nDTEND:20171127T180000Z\n"
+                    "END:VEVENT\nEND:VCALENDAR\n"
+                ],
+            )
+        ]
+    ],
+)
+async def test_search_matches_event_without_title(
+    get_api_events: Callable[[str], Awaitable[dict[str, Any]]],
+    setup_platform_cb: Callable[[], Awaitable[None]],
+) -> None:
+    """Test a search that accepts empty text returns an event without a title."""
+    await setup_platform_cb()
+
+    events = await get_api_events("calendar.example_example")
+    assert [event["uid"] for event in events] == ["no-title"]
 
 
 async def test_cancelled_event_is_not_returned(
@@ -1619,6 +1653,862 @@ async def test_get_events_sorted_dst_fallback(
         "first",
         "second",
     ]
+
+
+SERIES_START = """DTSTART;TZID=Europe/Berlin:20260908T100000
+DTEND;TZID=Europe/Berlin:20260908T110000
+"""
+
+MOVED_OCCURRENCE = """BEGIN:VEVENT
+UID:series
+DTSTAMP:20260901T000000Z
+RECURRENCE-ID;TZID=Europe/Berlin:20260915T100000
+DTSTART;TZID=Europe/Berlin:20260916T140000
+DTEND;TZID=Europe/Berlin:20260916T150000
+SUMMARY:Moved
+END:VEVENT
+"""
+
+
+def _ics_series(rrule: str, *, extra: str = "", overrides: str = "") -> str:
+    """Return a VCALENDAR holding a series, with optional changed occurrences."""
+    return (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Test//CalDAV Client//EN\n"
+        f"BEGIN:VEVENT\nUID:series\nDTSTAMP:20260901T000000Z\n{SERIES_START}"
+        f"RRULE:{rrule}\nSUMMARY:Weekly\n{extra}END:VEVENT\n"
+        f"{overrides}END:VCALENDAR\n"
+    )
+
+
+async def _get_events(
+    hass_client: ClientSessionGenerator,
+    start: str = "2026-09-01T00:00:00Z",
+    end: str = "2026-10-01T00:00:00Z",
+) -> list[dict[str, Any]]:
+    """Return the events in a time range from the API."""
+    client = await hass_client()
+    response = await client.get(f"/api/calendars/{TEST_ENTITY}?start={start}&end={end}")
+    assert response.status == HTTPStatus.OK
+    return await response.json()
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
+                [_ics_series("FREQ=WEEKLY;COUNT=3", overrides=MOVED_OCCURRENCE)],
+            )
+        ]
+    ],
+)
+async def test_get_events_of_series(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+) -> None:
+    """Test the occurrences of a series have the rule and their own recurrence id."""
+    await setup_platform_cb()
+
+    assert [
+        (
+            event["summary"],
+            event["start"]["dateTime"],
+            event["recurrence_id"],
+            event["rrule"],
+        )
+        for event in await _get_events(hass_client)
+    ] == [
+        (
+            "Weekly",
+            "2026-09-08T08:00:00+00:00",
+            "20260908T100000",
+            "FREQ=WEEKLY;COUNT=3",
+        ),
+        ("Moved", "2026-09-16T12:00:00+00:00", "20260915T100000", None),
+        (
+            "Weekly",
+            "2026-09-22T08:00:00+00:00",
+            "20260922T100000",
+            "FREQ=WEEKLY;COUNT=3",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    ("calendars", "expected"),
+    [
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME, [_ics_series("FREQ=HOURLY;COUNT=2")]
+                )
+            ],
+            [("Weekly", None), ("Weekly", None)],
+            id="unsupported_frequency",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=3",
+                            extra=(
+                                "STATUS:CONFIRMED\nSTATUS:CONFIRMED\n"
+                                "EXDATE;TZID=Europe/Berlin:20260922T100000\n"
+                                "EXDATE;TZID=Europe/Berlin:20260908T100000\n"
+                                "RDATE;TZID=Europe/Berlin:20260910T100000\n"
+                                "RDATE;TZID=Europe/Berlin:20260911T100000\n"
+                                "RDATE;TZID=Europe/Berlin:20260912T100000\n"
+                                "BEGIN:VALARM\nTRIGGER:-PT15M\nEND:VALARM\n"
+                            ),
+                            overrides=MOVED_OCCURRENCE,
+                        )
+                    ],
+                )
+            ],
+            [
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+                ("Moved", None),
+            ],
+            id="repeated_property_and_invalid_alarm",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [_ics_series("FREQ=WEEKLY;UNTIL=20260914T235959Z;COUNT=-1")],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;UNTIL=20260914T235959Z")],
+            id="negative_count",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series("FREQ=WEEKLY;COUNT=1").replace(
+                            "SUMMARY:Weekly\n", ""
+                        )
+                    ],
+                )
+            ],
+            [("", "FREQ=WEEKLY;COUNT=1")],
+            id="no_summary",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=3",
+                            overrides=MOVED_OCCURRENCE.replace(
+                                "SUMMARY:Moved", "STATUS:CANCELLED"
+                            ),
+                        )
+                    ],
+                )
+            ],
+            [
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+            ],
+            id="cancelled_occurrence",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME, [_ics_series("FREQ=WEEKLY;COUNT=1;BYDAY=TH")]
+                )
+            ],
+            [
+                ("Weekly", "FREQ=WEEKLY;COUNT=1;BYDAY=TH"),
+                ("Weekly", "FREQ=WEEKLY;COUNT=1;BYDAY=TH"),
+            ],
+            id="rule_not_matching_the_start",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Test//EN\n"
+                        + MOVED_OCCURRENCE.replace(
+                            "SUMMARY",
+                            "RRULE:FREQ=WEEKLY\n"
+                            "RDATE;TZID=Europe/Berlin:20260918T100000\nSUMMARY",
+                        )
+                        + "END:VCALENDAR\n"
+                    ],
+                )
+            ],
+            [("Moved", None)],
+            id="occurrence_with_rule_of_series",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=3",
+                            overrides=MOVED_OCCURRENCE.replace(
+                                "RECURRENCE-ID", "RECURRENCE-ID;RANGE=THISANDFUTURE"
+                            ).replace("SUMMARY", "RRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY"),
+                        )
+                    ],
+                )
+            ],
+            [
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+                ("Moved", None),
+                ("Moved", None),
+            ],
+            id="this_and_future_occurrences",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=2",
+                            extra="PRIORITY:high\n",
+                            overrides=MOVED_OCCURRENCE.replace(
+                                "20260915T100000", "20260915T000000"
+                            ),
+                        ).replace(
+                            "-//Test//CalDAV Client//EN", "Microsoft Exchange Server"
+                        )
+                    ],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;COUNT=2"), ("Moved", None)],
+            id="exchange_recurrence_id",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series("FREQ=WEEKLY;COUNT=2", overrides=MOVED_OCCURRENCE)
+                        .replace(SERIES_START, "DTSTART;VALUE=DATE:20260908\n")
+                        .replace(
+                            "RECURRENCE-ID;TZID=Europe/Berlin:20260915T100000",
+                            "RECURRENCE-ID:20260915T000000Z",
+                        )
+                    ],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;COUNT=2"), ("Moved", None)],
+            id="all_day_series_with_time_in_recurrence_id",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series("FREQ=WEEKLY;COUNT=3", overrides=MOVED_OCCURRENCE)
+                        .replace(SERIES_START, "DTSTART;VALUE=DATE:20260908\n")
+                        .replace(
+                            "RECURRENCE-ID;TZID=Europe/Berlin:20260915T100000",
+                            "RECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20260915",
+                        )
+                    ],
+                )
+            ],
+            [
+                ("Weekly", "FREQ=WEEKLY;COUNT=3"),
+                ("Moved", None),
+                ("Moved", None),
+            ],
+            id="all_day_series_with_this_and_future_occurrences",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=2",
+                            overrides=MOVED_OCCURRENCE.replace(
+                                "DTSTART;TZID=Europe/Berlin:20260916T140000\n"
+                                "DTEND;TZID=Europe/Berlin:20260916T150000\n",
+                                "DTSTART;VALUE=DATE:20260916\n",
+                            ),
+                        )
+                    ],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;COUNT=2"), ("Moved", None)],
+            id="timed_series_with_all_day_occurrence",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=2",
+                            overrides=MOVED_OCCURRENCE
+                            + "BEGIN:VEVENT\nUID:other\nDTSTAMP:20260901T000000Z\n"
+                            "DTSTART;VALUE=DATE:20260920\nSUMMARY:Other\nEND:VEVENT\n",
+                        )
+                    ],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;COUNT=2"), ("Moved", None), ("Other", None)],
+            id="timed_series_with_other_all_day_event",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Test//EN\n"
+                        + MOVED_OCCURRENCE.replace("202609", "202509")
+                        + MOVED_OCCURRENCE
+                        + "END:VCALENDAR\n"
+                    ],
+                )
+            ],
+            [("Moved", None)],
+            id="occurrences_without_series",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [_ics_series("FREQ=WEEKLY;UNTIL=20260907T215959Z")],
+                )
+            ],
+            [],
+            id="series_ending_before_its_start",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [_ics_series("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260908T080000Z")],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;UNTIL=20260908T080000Z;BYDAY=MO")],
+            id="series_ending_at_its_start",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=1", extra="STATUS;VALUE=INTEGER:5\n"
+                        )
+                    ],
+                )
+            ],
+            [("Weekly", "FREQ=WEEKLY;COUNT=1")],
+            id="invalid_status_type",
+        ),
+    ],
+)
+async def test_get_events_of_unusual_series(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    expected: list[tuple[str, str | None]],
+) -> None:
+    """Test the occurrences and rules returned for less common data."""
+    await setup_platform_cb()
+
+    assert [
+        (event["summary"], event["rrule"]) for event in await _get_events(hass_client)
+    ] == expected
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_series(
+                            "FREQ=WEEKLY;COUNT=1",
+                            extra=(
+                                "LOCATION:Hamburg\nDESCRIPTION:Bring a laptop\n"
+                                "STATUS:tentative\n"
+                            ),
+                        ).replace(valid, invalid)
+                    ],
+                )
+            ],
+            id=invalid_id,
+        )
+        for invalid_id, valid, invalid in (
+            ("priority", "LOCATION", "PRIORITY:high\nLOCATION"),
+            ("url", "LOCATION", "URL;VALUE=PERIOD:http://example.com\nLOCATION"),
+            ("dtstamp", "DTSTAMP:20260901T000000Z", "DTSTAMP:"),
+            ("empty_exdate", "STATUS", "EXDATE:\nSTATUS"),
+            ("repeated_description", "STATUS", "DESCRIPTION:Other\nSTATUS"),
+            ("malformed_line", "STATUS", "not a property\nSTATUS"),
+            ("method", "BEGIN:VEVENT", "METHOD:A\nMETHOD:B\nBEGIN:VEVENT"),
+            (
+                "alarm",
+                "END:VEVENT",
+                "BEGIN:VALARM\nTRIGGER:foo\nEND:VALARM\nEND:VEVENT",
+            ),
+            (
+                "lower_case_alarm",
+                "END:VEVENT",
+                "begin:valarm\nTRIGGER:foo\nend:valarm\nEND:VEVENT",
+            ),
+            (
+                "time_zone",
+                "BEGIN:VEVENT",
+                "BEGIN:VTIMEZONE\nTZID:Europe/Berlin\nBEGIN:STANDARD\n"
+                "DTSTART:19701025T030000Z\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0100\n"
+                "END:STANDARD\nEND:VTIMEZONE\nBEGIN:VEVENT",
+            ),
+        )
+    ],
+)
+async def test_get_events_with_invalid_property(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+) -> None:
+    """Test an invalid property that isn't needed doesn't affect the others."""
+    await setup_platform_cb()
+
+    assert await _get_events(hass_client) == [
+        {
+            "start": {"dateTime": "2026-09-08T08:00:00+00:00"},
+            "end": {"dateTime": "2026-09-08T09:00:00+00:00"},
+            "summary": "Weekly",
+            "description": "Bring a laptop",
+            "location": "Hamburg",
+            "uid": "series",
+            "recurrence_id": "20260908T100000",
+            "rrule": "FREQ=WEEKLY;COUNT=1",
+            "status": "tentative",
+        }
+    ]
+
+
+@pytest.mark.parametrize("tz", ["Europe/Berlin"])
+@pytest.mark.parametrize(
+    ("calendars", "expected"),
+    [
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME, [_ics_event("Event", "DTSTART:20260910T080000Z")]
+                )
+            ],
+            [("2026-09-10T10:00:00+02:00", "2026-09-10T10:30:00+02:00")],
+            id="no_end",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [_ics_event("Event", "DTSTART:20260910T080000Z\nDURATION:PT0S")],
+                )
+            ],
+            [("2026-09-10T10:00:00+02:00", "2026-09-10T10:30:00+02:00")],
+            id="no_duration",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event", "DTSTART:20260910T080000Z\nDTEND:20260910T070000Z"
+                        )
+                    ],
+                )
+            ],
+            [("2026-09-10T10:00:00+02:00", "2026-09-10T10:30:00+02:00")],
+            id="end_before_start",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [_ics_event("Event", "DTSTART;TZID=Europe/Berlin:20260329T023000")],
+                )
+            ],
+            [("2026-03-29T03:30:00+02:00", "2026-03-29T04:00:00+02:00")],
+            id="skipped_hour",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event",
+                            "DTSTART;TZID=Europe/Berlin:20260329T010000\n"
+                            "DTEND;TZID=Europe/Berlin:20260329T023000",
+                        )
+                    ],
+                )
+            ],
+            [("2026-03-29T01:00:00+01:00", "2026-03-29T03:30:00+02:00")],
+            id="end_in_skipped_hour",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event", "DTSTART:20261025T003000Z\nDTEND:20261025T011500Z"
+                        )
+                    ],
+                )
+            ],
+            [("2026-10-25T02:30:00+02:00", "2026-10-25T03:00:00+01:00")],
+            id="end_of_daylight_saving_time",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event", "DTSTART:20261025T003000Z\nDTEND:20261025T013000Z"
+                        )
+                    ],
+                )
+            ],
+            [("2026-10-25T02:30:00+02:00", "2026-10-25T02:30:00+01:00")],
+            id="repeated_hour",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [_ics_event("Event", "DTSTART:20261024T220000\nDURATION:PT8H")],
+                )
+            ],
+            [("2026-10-24T22:00:00+02:00", "2026-10-25T05:00:00+01:00")],
+            id="no_time_zone",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event",
+                            "DTSTART;TZID=Foo/Bar:20260910T100000\nDURATION:PT1H",
+                        )
+                    ],
+                )
+            ],
+            [("2026-09-10T10:00:00+02:00", "2026-09-10T11:00:00+02:00")],
+            id="unknown_time_zone",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event",
+                            "DTSTART;TZID=Europe/Berlin:20261025T023000\n"
+                            "DURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=2",
+                        )
+                    ],
+                )
+            ],
+            [
+                ("2026-10-25T02:30:00+02:00", "2026-10-25T02:30:00+01:00"),
+                ("2026-10-26T02:30:00+01:00", "2026-10-26T03:30:00+01:00"),
+            ],
+            id="series_starting_in_repeated_hour",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event",
+                            "DTSTART:20260329T023000\nDTEND:20260329T030000\n"
+                            "RRULE:FREQ=DAILY;COUNT=2",
+                        )
+                    ],
+                )
+            ],
+            [
+                ("2026-03-29T03:30:00+02:00", "2026-03-29T04:00:00+02:00"),
+                ("2026-03-30T02:30:00+02:00", "2026-03-30T03:00:00+02:00"),
+            ],
+            id="series_starting_in_skipped_hour",
+        ),
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event",
+                            "DTSTART:20260910T080000Z\nDURATION:PT1H\nRRULE:",
+                        )
+                    ],
+                )
+            ],
+            [("2026-09-10T10:00:00+02:00", "2026-09-10T11:00:00+02:00")],
+            id="empty_rule",
+        ),
+    ],
+)
+async def test_get_events_start_and_end(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    expected: list[tuple[str, str]],
+) -> None:
+    """Test the local start and end of an event."""
+    await setup_platform_cb()
+
+    events = await _get_events(
+        hass_client, "2026-03-01T00:00:00Z", "2026-11-01T00:00:00Z"
+    )
+    assert [
+        (event["start"]["dateTime"], event["end"]["dateTime"]) for event in events
+    ] == expected
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME, [_ics_event("Event", "DTSTART:20260910T080000Z")]
+            )
+        ]
+    ],
+)
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        pytest.param(
+            "2026-09-10T08:15:00Z", "2026-09-10T08:45:00Z", id="starts_after_event"
+        ),
+        pytest.param("0001-01-01T00:00:00Z", "9999-12-31T00:00:00Z", id="widest_range"),
+    ],
+)
+async def test_get_events_returns_event_without_end(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    start: str,
+    end: str,
+) -> None:
+    """Test an event without an end is found in different ranges."""
+    await setup_platform_cb()
+
+    events = await _get_events(hass_client, start, end)
+    assert [event["summary"] for event in events] == ["Event"]
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
+                [_ics_event("Event", "DTSTART;VALUE=DATE:20260910\nDURATION:P0D")],
+            )
+        ]
+    ],
+)
+@pytest.mark.parametrize("start", ["2026-09-01T00:00:00Z", "2026-09-10T08:00:00Z"])
+async def test_get_events_all_day_without_duration(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    start: str,
+) -> None:
+    """Test an all-day event without a duration lasts a day."""
+    await setup_platform_cb()
+
+    events = await _get_events(hass_client, start)
+    assert [(event["start"], event["end"]) for event in events] == [
+        ({"date": "2026-09-10"}, {"date": "2026-09-11"})
+    ]
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
+                [
+                    _ics_event(
+                        "Event",
+                        "DTSTART;TZID=Central Standard Time (Mexico):20220711T100000\n"
+                        f"PRIORITY:{priority}",
+                    ).replace(
+                        "BEGIN:VEVENT",
+                        "BEGIN:VTIMEZONE\nTZID:Central Standard Time (Mexico)\n"
+                        "BEGIN:STANDARD\nDTSTART:16010101T000000\n"
+                        "TZOFFSETFROM:-0600\nTZOFFSETTO:-0600\nEND:STANDARD\n"
+                        "END:VTIMEZONE\nBEGIN:VEVENT",
+                    )
+                    for priority in ("5", "high")
+                ],
+            )
+        ]
+    ],
+)
+async def test_get_events_before_change_of_time_zone(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+) -> None:
+    """Test an event before the time zone it defines stopped changing its clocks."""
+    await setup_platform_cb()
+
+    events = await _get_events(
+        hass_client, "2022-07-01T00:00:00Z", "2022-08-01T00:00:00Z"
+    )
+    assert [event["start"]["dateTime"] for event in events] == [
+        "2022-07-11T15:00:00+00:00"
+    ] * 2
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event", f"{start}:20260910T080000\nPRIORITY:{priority}"
+                        ).replace("BEGIN:VEVENT", f"{time_zone}\nBEGIN:VEVENT")
+                        for priority in ("5", "high")
+                    ],
+                )
+            ],
+            id=time_zone_id,
+        )
+        for time_zone_id, start, time_zone in (
+            ("calendar", "DTSTART", "X-WR-TIMEZONE:Europe/Berlin"),
+            (
+                "own_definition",
+                "DTSTART;TZID=Custom",
+                "BEGIN:VTIMEZONE\nTZID:Custom\nBEGIN:STANDARD\n"
+                "DTSTART:19700101T000000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0200\n"
+                "END:STANDARD\nEND:VTIMEZONE",
+            ),
+        )
+    ],
+)
+async def test_get_events_in_time_zone_of_calendar_object(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+) -> None:
+    """Test an invalid property doesn't affect the time zone of the event."""
+    await setup_platform_cb()
+
+    assert [event["start"]["dateTime"] for event in await _get_events(hass_client)] == [
+        "2026-09-10T06:00:00+00:00"
+    ] * 2
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event("Broken", f"DTSTART:20260910T080000Z\n{broken}"),
+                        _ics_event("Other", "DTSTART:20260910T100000Z"),
+                    ],
+                )
+            ],
+            id=broken_id,
+        )
+        for broken_id, broken in (
+            ("endless_rule", "RRULE:FREQ=WEEKLY;INTERVAL=0"),
+            ("escaped_line_break", "RRULE:FREQ=WEEKLY;\\nCOUNT=2\nPRIORITY:high"),
+            ("huge_duration", "DURATION:P9999999D"),
+            ("invalid_value_type", "CATEGORIES;VALUE=INTEGER:5"),
+            ("long_time_zone_id", f"EXDATE;TZID={'x' * 300}:20260910T080000"),
+            (
+                "repeated_time_zone_id",
+                "PRIORITY:high\nBEGIN:VTIMEZONE\nTZID:Foo\nTZID:Bar\n"
+                "BEGIN:STANDARD\nDTSTART:19701025T030000\nTZOFFSETFROM:+0200\n"
+                "TZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE",
+            ),
+            ("missing_end", "BEGIN:VALARM"),
+        )
+    ],
+)
+async def test_get_events_skips_unreadable_event(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Test an event that can't be read doesn't affect the other events."""
+    await setup_platform_cb()
+
+    events = await _get_events(hass_client)
+    assert [event["summary"] for event in events] == ["Other"]
+    assert f"Skipped event 0.ics in calendar {CALENDAR_NAME}" in caplog.text
+
+
+@pytest.mark.parametrize("tz", [AMERICA_NEW_YORK])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
+                [
+                    _ics_event(day, f"DTSTART;VALUE=DATE:202609{day}")
+                    for day in ("09", "10", "11")
+                ],
+            )
+        ]
+    ],
+)
+async def test_get_events_searches_wider_range(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    calendars: list[Mock],
+) -> None:
+    """Test a day is added to the search, but only events in the range are returned."""
+    await setup_platform_cb()
+
+    events = await _get_events(
+        hass_client, "2026-09-10T04:00:00Z", "2026-09-11T04:00:00Z"
+    )
+    assert [event["summary"] for event in events] == ["10"]
+
+    search = calendars[0].search.call_args.kwargs
+    assert "expand" not in search
+    assert search["post_filter"] is False
+    assert search["start"].isoformat() == "2026-09-09T00:00:00-04:00"
+    assert search["end"].isoformat() == "2026-09-12T00:00:00-04:00"
 
 
 @pytest.mark.parametrize("tz", [UTC])
