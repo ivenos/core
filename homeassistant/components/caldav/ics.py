@@ -24,13 +24,15 @@ DEFAULT_DURATION = timedelta(minutes=30)
 FOLDS = re.compile(r"(?<![\r\n])(?:\r?\n)+[ \t]")
 
 ALARMS = re.compile(
-    r"^BEGIN:VALARM.*?^END:VALARM\s+", re.DOTALL | re.IGNORECASE | re.MULTILINE
+    r"^BEGIN:VALARM\s++(?:(?!(?:BEGIN|END):VALARM)[^\n]*\n)*+END:VALARM\s+",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 TIME_ZONES = re.compile(
-    r"^BEGIN:VTIMEZONE\s+(?:(?!BEGIN:|END:)[^\n]*\n)*?"
-    r'TZID(?:;(?:"[^"\n]*"|[^":\n])*)?:([^\r\n]*).*?^END:VTIMEZONE\s+',
-    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+    r"^BEGIN:VTIMEZONE\s++(?>(?:(?!BEGIN:|END:)[^\n]*\n)*?"
+    r'TZID(?:;(?:"[^"\n]*"|[^":\n])*)?:([^\r\n]*))'
+    r"(?:(?!(?:BEGIN|END):VTIMEZONE)[^\n]*\n)*+END:VTIMEZONE\s+",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 # The properties that place an event in time or that Home Assistant shows, and the
