@@ -9,5 +9,10 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "loggers": ["caldav", "ical", "vobject"],
-  "requirements": ["caldav==3.7.0a0", "ical==16.0.0", "icalendar==7.3.3", "vobject==0.9.9"]
+  "requirements": [
+    "caldav==3.7.0a0",
+    "ical==16.0.0",
+    "icalendar==7.3.3",
+    "vobject==0.9.9"
+  ]
 }

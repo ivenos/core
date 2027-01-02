@@ -21,13 +21,15 @@ from homeassistant.util import dt as dt_util
 # For events without an end, as in local_calendar
 DEFAULT_DURATION = timedelta(minutes=30)
 
+FOLDS = re.compile(r"(?<![\r\n])(?:\r?\n)+[ \t]")
+
 ALARMS = re.compile(
     r"^BEGIN:VALARM.*?^END:VALARM\s+", re.DOTALL | re.IGNORECASE | re.MULTILINE
 )
 
 TIME_ZONES = re.compile(
-    r"^BEGIN:VTIMEZONE\s+(?:(?!BEGIN:|END:)[^\n]*\n)*?TZID:([^\r\n]*)"
-    r".*?^END:VTIMEZONE\s+",
+    r"^BEGIN:VTIMEZONE\s+(?:(?!BEGIN:|END:)[^\n]*\n)*?"
+    r'TZID(?:;(?:"[^"\n]*"|[^":\n])*)?:([^\r\n]*).*?^END:VTIMEZONE\s+',
     re.DOTALL | re.IGNORECASE | re.MULTILINE,
 )
 
@@ -58,7 +60,8 @@ def get_events(
     # ical ignores earlier rules of a Windows time zone that the object defines
     known_time_zones = available_timezones(include_extended=True)
     ics = TIME_ZONES.sub(
-        lambda match: "" if match[1] in known_time_zones else match[0], resource.data
+        lambda match: "" if match[1] in known_time_zones else match[0],
+        FOLDS.sub("", resource.data),
     )
     try:
         calendar = _parse(ics)

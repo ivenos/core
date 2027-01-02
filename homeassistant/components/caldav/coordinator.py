@@ -136,8 +136,9 @@ class CalDavUpdateCoordinator(DataUpdateCoordinator[CalendarEvent | None]):
         self, start_of_today: datetime, start_of_tomorrow: datetime
     ) -> tuple[CalendarEvent | None, timedelta | None]:
         """Fetch and parse the next matching event."""
+        events = self._get_events(start_of_today, start_of_tomorrow)
         now = dt_util.now()
-        for event in self._get_events(start_of_today, start_of_tomorrow):
+        for event in events:
             if event.all_day and not self.include_all_day:
                 continue
             if event.end_datetime_local <= now:

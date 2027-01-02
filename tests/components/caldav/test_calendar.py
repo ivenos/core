@@ -1699,6 +1699,47 @@ async def _get_events(
         [
             _mock_calendar_holding(
                 CALENDAR_NAME,
+                [
+                    _ics_event(
+                        "First", "DTSTART:20260910T080000Z\nDTEND:20260910T090000Z"
+                    ),
+                    _ics_event(
+                        "Second", "DTSTART:20260910T100000Z\nDTEND:20260910T110000Z"
+                    ),
+                ],
+            )
+        ]
+    ],
+)
+async def test_event_ending_during_update(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    calendars: list[Mock],
+    setup_platform_cb: Callable[[], Awaitable[None]],
+) -> None:
+    """Test an event that ends while the events are fetched isn't the next event."""
+    events = calendars[0].search.return_value
+
+    def _search(**kwargs: Any) -> list[Event]:
+        freezer.move_to("2026-09-10T09:00:00Z")
+        return events
+
+    calendars[0].search.side_effect = _search
+    freezer.move_to("2026-09-10T08:59:59Z")
+    await setup_platform_cb()
+
+    state = hass.states.get(TEST_ENTITY)
+    assert state
+    assert state.attributes["message"] == "Second"
+
+
+@pytest.mark.parametrize("tz", [UTC])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
                 [_ics_series("FREQ=WEEKLY;COUNT=3", overrides=MOVED_OCCURRENCE)],
             )
         ]
@@ -2057,6 +2098,7 @@ async def test_get_events_of_unusual_series(
             ("url", "LOCATION", "URL;VALUE=PERIOD:http://example.com\nLOCATION"),
             ("dtstamp", "DTSTAMP:20260901T000000Z", "DTSTAMP:"),
             ("empty_exdate", "STATUS", "EXDATE:\nSTATUS"),
+            ("empty_line_in_text", "Bring a laptop", "Bring\n\n  a laptop"),
             ("repeated_description", "STATUS", "DESCRIPTION:Other\nSTATUS"),
             ("malformed_line", "STATUS", "not a property\nSTATUS"),
             ("method", "BEGIN:VEVENT", "METHOD:A\nMETHOD:B\nBEGIN:VEVENT"),
@@ -2353,25 +2395,37 @@ async def test_get_events_all_day_without_duration(
 @pytest.mark.parametrize(
     "calendars",
     [
-        [
-            _mock_calendar_holding(
-                CALENDAR_NAME,
-                [
-                    _ics_event(
-                        "Event",
-                        "DTSTART;TZID=Central Standard Time (Mexico):20220711T100000\n"
-                        f"PRIORITY:{priority}",
-                    ).replace(
-                        "BEGIN:VEVENT",
-                        "BEGIN:VTIMEZONE\nTZID:Central Standard Time (Mexico)\n"
-                        "BEGIN:STANDARD\nDTSTART:16010101T000000\n"
-                        "TZOFFSETFROM:-0600\nTZOFFSETTO:-0600\nEND:STANDARD\n"
-                        "END:VTIMEZONE\nBEGIN:VEVENT",
-                    )
-                    for priority in ("5", "high")
-                ],
-            )
-        ]
+        pytest.param(
+            [
+                _mock_calendar_holding(
+                    CALENDAR_NAME,
+                    [
+                        _ics_event(
+                            "Event",
+                            "DTSTART;TZID=Central Standard Time (Mexico)"
+                            f":20220711T100000\nPRIORITY:{priority}",
+                        ).replace(
+                            "BEGIN:VEVENT",
+                            f"BEGIN:VTIMEZONE\n{time_zone_id}\n"
+                            "BEGIN:STANDARD\nDTSTART:16010101T000000\n"
+                            "TZOFFSETFROM:-0600\nTZOFFSETTO:-0600\nEND:STANDARD\n"
+                            "END:VTIMEZONE\nBEGIN:VEVENT",
+                        )
+                        for priority in ("5", "high")
+                    ],
+                )
+            ],
+            id=param_id,
+        )
+        for param_id, time_zone_id in (
+            ("plain", "TZID:Central Standard Time (Mexico)"),
+            ("folded", "TZID:Central Standard\n  Time (Mexico)"),
+            ("parameter", 'TZID;X-SOURCE="a:b":Central Standard Time (Mexico)'),
+            (
+                "not_first",
+                "LAST-MODIFIED:20220101T000000Z\nTZID:Central Standard Time (Mexico)",
+            ),
+        )
     ],
 )
 async def test_get_events_before_change_of_time_zone(
@@ -2413,6 +2467,13 @@ async def test_get_events_before_change_of_time_zone(
                 "own_definition",
                 "DTSTART;TZID=Custom",
                 "BEGIN:VTIMEZONE\nTZID:Custom\nBEGIN:STANDARD\n"
+                "DTSTART:19700101T000000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0200\n"
+                "END:STANDARD\nEND:VTIMEZONE",
+            ),
+            (
+                "own_definition_starting_with_known_name",
+                'DTSTART;TZID="UTC +02:00"',
+                "BEGIN:VTIMEZONE\nTZID:UTC +02:00\nBEGIN:STANDARD\n"
                 "DTSTART:19700101T000000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0200\n"
                 "END:STANDARD\nEND:VTIMEZONE",
             ),
