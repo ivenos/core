@@ -28,8 +28,9 @@ _LOGGER = logging.getLogger(__name__)
 MIN_TIME_BETWEEN_UPDATES = timedelta(minutes=15)
 OFFSET = "!!"
 
-# Servers place all-day and floating events in their own time zone
-SEARCH_MARGIN = timedelta(days=1)
+# Servers place all-day and floating events in their own time zone, which can be up
+# to 26 hours away
+SEARCH_MARGIN = timedelta(days=2)
 
 
 class CalDavUpdateCoordinator(DataUpdateCoordinator[CalendarEvent | None]):

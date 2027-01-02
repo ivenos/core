@@ -2557,7 +2557,7 @@ async def test_get_events_searches_wider_range(
     setup_platform_cb: Callable[[], Awaitable[None]],
     calendars: list[Mock],
 ) -> None:
-    """Test a day is added to the search, but only events in the range are returned."""
+    """Test two days are added to the search, but only events in the range are returned."""
     await setup_platform_cb()
 
     events = await _get_events(
@@ -2568,8 +2568,90 @@ async def test_get_events_searches_wider_range(
     search = calendars[0].search.call_args.kwargs
     assert "expand" not in search
     assert search["post_filter"] is False
-    assert search["start"].isoformat() == "2026-09-09T00:00:00-04:00"
-    assert search["end"].isoformat() == "2026-09-12T00:00:00-04:00"
+    assert search["start"].isoformat() == "2026-09-08T00:00:00-04:00"
+    assert search["end"].isoformat() == "2026-09-13T00:00:00-04:00"
+
+
+@pytest.mark.parametrize("tz", ["Pacific/Kiritimati"])
+@pytest.mark.parametrize(
+    "calendars",
+    [
+        [
+            _mock_calendar_holding(
+                CALENDAR_NAME,
+                [_ics_event("Event", "DTSTART:20260910T100000\nDURATION:PT30M")],
+            )
+        ]
+    ],
+)
+async def test_get_events_with_server_in_distant_time_zone(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    calendars: list[Mock],
+) -> None:
+    """Test an event without a time zone that the server places 25 hours later."""
+    await setup_platform_cb()
+    events = calendars[0].search.return_value
+    server_time_zone = zoneinfo.ZoneInfo("Pacific/Pago_Pago")
+    server_start = dt.datetime(2026, 9, 10, 10, 0, tzinfo=server_time_zone)
+    server_end = dt.datetime(2026, 9, 10, 10, 30, tzinfo=server_time_zone)
+
+    def _search(*, start: dt.datetime, end: dt.datetime, **kwargs: Any) -> list[Event]:
+        return events if server_start < end and server_end > start else []
+
+    calendars[0].search.side_effect = _search
+
+    events_in_range = await _get_events(
+        hass_client, "2026-09-09T20:00:00Z", "2026-09-09T20:15:00Z"
+    )
+    assert [event["start"]["dateTime"] for event in events_in_range] == [
+        "2026-09-10T10:00:00+14:00"
+    ]
+
+
+@pytest.mark.parametrize("tz", ["Europe/Berlin"])
+@pytest.mark.parametrize(
+    ("calendars", "expected"),
+    [
+        pytest.param(
+            [_mock_calendar_holding(CALENDAR_NAME, [_ics_series(rrule)])],
+            expected,
+            id=until_id,
+        )
+        for until_id, rrule, expected in (
+            (
+                "date",
+                "FREQ=DAILY;BYHOUR=0,10;UNTIL=20260909",
+                [
+                    "2026-09-08T10:00:00+02:00",
+                    "2026-09-09T00:00:00+02:00",
+                    "2026-09-09T10:00:00+02:00",
+                ],
+            ),
+            (
+                "before_local_start",
+                "FREQ=WEEKLY;UNTIL=20260922T090000",
+                ["2026-09-08T10:00:00+02:00", "2026-09-15T10:00:00+02:00"],
+            ),
+            (
+                "at_local_start",
+                "FREQ=WEEKLY;UNTIL=20260915T100000",
+                ["2026-09-08T10:00:00+02:00", "2026-09-15T10:00:00+02:00"],
+            ),
+        )
+    ],
+)
+async def test_get_events_until_without_time_zone(
+    hass_client: ClientSessionGenerator,
+    setup_platform_cb: Callable[[], Awaitable[None]],
+    expected: list[str],
+) -> None:
+    """Test a rule that ends on a date or at a time in the time zone of the event."""
+    await setup_platform_cb()
+
+    assert [
+        event["start"]["dateTime"] for event in await _get_events(hass_client)
+    ] == expected
 
 
 @pytest.mark.parametrize("tz", [UTC])
